@@ -124,6 +124,9 @@ EXTRA_WINSOR_OVERRIDE = {
     )
 }
 
+BOND_SECTOR = "채권"
+WEIGHT_COLS = ["일자", SECTOR_COL, "종목코드", "종목명", "비중"]
+WEIGHTS_CSV = "포트폴리오_일별비중.csv"
 REGULAR_EVENTS = ("최초 편입", "분기 리밸런싱", "정기대체 리밸런싱")
 LoyaltyMode = Literal["off", "hold", "streak"]
 
@@ -995,6 +998,7 @@ class BacktestResult:
     stats: pd.DataFrame
     yearly: pd.DataFrame
     score_desc: str = ""
+    weights: pd.DataFrame = field(default_factory=pd.DataFrame)  # 일별 종목·채권 비중 이력 (롱 포맷)
 
 
 def run_backtest(cfg: BacktestConfig, data: MarketData, log: LogFn = print,
@@ -1024,6 +1028,7 @@ def run_backtest(cfg: BacktestConfig, data: MarketData, log: LogFn = print,
     bond_value, value, started = 0.0, 1.0, False
     next_rebal = pd.Period(dates[0], "M")
     daily, rebal_log, hold_log = [], [], []
+    weight_log: list[tuple] = []  # (일자, 업종, 종목코드, 종목명, 비중(전체))
     signal_asset_drift, signal_sector_drift = 0.0, 0.0
     held_since: dict[str, pd.Timestamp] = {}
     streak_state = {"counts": {}, "warmed": cfg.loyalty_warmup_quarters <= 0}
@@ -1227,12 +1232,19 @@ def run_backtest(cfg: BacktestConfig, data: MarketData, log: LogFn = print,
                 "일수익률": value / prev_value - 1.0 if prev_value > 0 else 0.0,
                 "자산군편차": asset_drift, "최대업종편차": max_sector_drift, "이벤트": event,
             })
+            if value > 0:
+                for t, v in stock_holdings.items():
+                    if v > 0:
+                        weight_log.append((d, sector_of.get(t, "기타"), t, names.get(t, t), v / value))
+                if bond_value > 0:
+                    weight_log.append((d, BOND_SECTOR, "", "국고채", bond_value / value))
 
     if not daily:
         raise ValueError("백테스트 기간 동안 편입된 종목이 없습니다. 업종 비중·기간·점수 결측을 확인하세요.")
 
     daily_df = pd.DataFrame(daily).set_index("일자")
     hold_df = add_holding_period_check(pd.DataFrame(hold_log), data, dates)
+    weights_df = pd.DataFrame(weight_log, columns=WEIGHT_COLS)
     final_df = build_final_holdings(data, dates[-1], stock_holdings, bond_value, value, held_since)
     benchmark = build_benchmark_value(cfg, load_kospi_series(cfg.kospi_csv), bond_ret_series, daily_df.index)
     stats = {"포트폴리오": perf_stats(daily_df["value"], cfg.risk_free_rate)}
@@ -1241,7 +1253,8 @@ def run_backtest(cfg: BacktestConfig, data: MarketData, log: LogFn = print,
     if progress:
         progress(1.0, "완료")
     return BacktestResult(cfg, daily_df, pd.DataFrame(rebal_log), hold_df, final_df, benchmark,
-                          pd.DataFrame(stats), yearly_stats(daily_df["value"], benchmark), score_cfg.describe())
+                          pd.DataFrame(stats), yearly_stats(daily_df["value"], benchmark), score_cfg.describe(),
+                          weights_df)
 
 
 # =============================================================================
@@ -1312,6 +1325,8 @@ def save_result(res: BacktestResult, out_dir: str | None = None) -> Path:
     res.stats.to_csv(out / "포트폴리오_성과요약.csv", encoding="utf-8-sig")
     res.yearly.to_csv(out / "포트폴리오_연도별성과.csv", encoding="utf-8-sig")
     res.final_holdings.to_csv(out / "포트폴리오_최종보유종목.csv", index=False, encoding="utf-8-sig")
+    if not res.weights.empty:
+        res.weights.to_csv(out / WEIGHTS_CSV, index=False, encoding="utf-8-sig")
     pd.Series(res.config.to_dict(), dtype=object).to_csv(out / "설정.csv", encoding="utf-8-sig", header=["값"])
     return out
 
